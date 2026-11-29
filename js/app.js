@@ -25,7 +25,7 @@ const sess = {
   get(k, d) { try { const v = sessionStorage.getItem(k); return v ? JSON.parse(v) : d; } catch { return d; } },
   set(k, v, replacer) { try { sessionStorage.setItem(k, JSON.stringify(v, replacer)); return true; } catch { return false; } }
 };
-const K = { cur: 'pmt2.current', hist: 'pmt2.history', prices: 'pmt2.prices', eprices: 'pmt2.etcPrices', theme: 'pmt2.theme' };
+const K = { cur: 'pmt2.current', hist: 'pmt2.history', prices: 'pmt2.prices', eprices: 'pmt2.etcPrices', theme: 'pmt2.theme', histOpen: 'pmt2.histOpen' };
 
 /* ---------- 아이템 데이터 ---------- */
 const USE = Object.fromEntries(ITEMS.map(i => [i.id, i]));
@@ -41,6 +41,12 @@ for (const it of ITEMS) {
 }
 for (const it of ETC) if (!ICON['e:' + it.icon]) ICON['e:' + it.icon] = it;
 const TEMPLATE_LIST = Object.keys(ICON).map(key => ({ key, url: key.startsWith('e:') ? `assets/etc/${key.slice(2)}.png` : `assets/items/${key.slice(2)}.png` }));
+// 물약 개당 가격 기본값: 회복량으로 매긴다 (HP 2당 1메소, MP 1당 1메소. 둘 다 회복하면 더한다).
+// 회복량이 %인 아이템(엘릭서 등)과 회복하지 않는 아이템(버프)은 값을 매길 수 없어서 NPC 상점가(안 팔면 0)
+const byRecovery = it => typeof it.hp === 'number' && typeof it.mp === 'number' && (it.hp > 0 || it.mp > 0);
+const defaultPrice = it => byRecovery(it) ? Math.round(it.hp / 2 + it.mp) : (it.buy != null ? it.buy : 0);
+const priceNote = it => (byRecovery(it) ? `기본값 ${fmt(defaultPrice(it))}메소 (HP 2당 1메소, MP 1당 1메소) · ` : '')
+  + (it.buy != null ? `NPC 상점가 ${fmt(it.buy)}메소` : 'NPC가 팔지 않는 아이템');
 const useImg = it => `assets/items/${it.icon}.png`;
 const etcImg = it => `assets/etc/${it.icon}.png`;
 
@@ -77,16 +83,17 @@ try {
 } catch (e) { worker = null; }
 // 백그라운드 작업을 못 쓰는 브라우저에서는 화면 쪽에서 직접 분석
 let localTpl = null;
-async function analyzeHere(blob) {
+// opts.loose: 확대된 캡처를 원래 크기로 되돌려 저장해 둔 사진 → 다시 읽을 때도 그렇게 읽는다
+async function analyzeHere(blob, opts = {}) {
   localTpl ||= loadTemplates(ICON_URLS, location.href).then(t => { if (t.missing) localTpl = null; return t; }, err => { localTpl = null; throw err; });
-  return processBlob(blob, await localTpl);
+  return processBlob(blob, await localTpl, opts);
 }
-function analyzeBlob(blob) {
-  if (!worker) return analyzeHere(blob);
+function analyzeBlob(blob, opts = {}) {
+  if (!worker) return analyzeHere(blob, opts);
   return new Promise((resolve, reject) => {
     const id = ++jobSeq; jobs.set(id, { resolve, reject });
-    worker.postMessage({ id, blob, icons: ICON_URLS, base: location.href });
-  }).catch(() => analyzeHere(blob));
+    worker.postMessage({ id, blob, icons: ICON_URLS, base: location.href, loose: !!opts.loose });
+  }).catch(() => analyzeHere(blob, opts));
 }
 
 /* ---------- 알림 ---------- */
@@ -241,8 +248,9 @@ async function runAnalysis(entry) {
   pending.add(entry.id); render();
   try {
     const blob = entry._blob || await (await fetch(entry.dataURL)).blob();
-    const { result, crop } = await analyzeBlob(blob);
+    const { result, crop } = await analyzeBlob(blob, { loose: entry.loose });
     results.set(entry.id, result);
+    entry.loose = !!result.loose; // 확대된 캡처를 되돌려 읽었으면 저장되는 사진도 되돌린 사진이다
     const { timings, ...keep } = result;
     entry.res = { v: VERSION, ...keep }; // 새로고침해도 다시 인식하지 않도록 결과도 저장
     // 화면 전체 캡처였다면 인벤토리·퀵슬롯 부분만 남긴다 (썸네일·저장·크게 보기 모두 가벼워짐)
@@ -321,6 +329,7 @@ function pickCounts(A, id) {
 function compute() {
   const A = { before: aggregate('before'), after: aggregate('after') };
   const ed = cur.edits;
+  const lp = cur.price || { i: {}, e: {} }; // 불러온 기록의 개당 가격 (loadRecord)
   const val = (side, key, rec) => ed[side][key] != null ? ed[side][key] : rec;
   const editedIds = prefix => [...new Set([...Object.keys(ed.before), ...Object.keys(ed.after)].filter(k => k.startsWith(prefix)).map(k => +k.slice(2)))];
 
@@ -334,7 +343,7 @@ function compute() {
     const it = USE[id], key = 'i:' + id;
     const pc = pickCounts(A, id), rb = pc.b, ra = pc.a;
     const b = val('before', key, rb), a = val('after', key, ra);
-    const price = prices[id] != null ? prices[id] : (it.buy != null ? it.buy : 0);
+    const price = lp.i[id] != null ? lp.i[id] : prices[id] != null ? prices[id] : defaultPrice(it);
     // 한쪽 개수를 모르면(그쪽에 소비 창 사진이 없고 퀵슬롯에도 없음) 변화를 계산하지 않는다
     const delta = a != null && b != null ? a - b : null;
     return { id, it, key, rb, ra, b, a, delta, price, value: delta == null ? 0 : delta * price, src: pc.src, unknown: delta == null };
@@ -352,7 +361,7 @@ function compute() {
       const it = ETCI[id], key = 'e:' + id;
       const rb = A.before.etc.get(id) || 0, ra = A.after.etc.get(id) || 0;
       const b = val('before', key, rb), a = val('after', key, ra);
-      const price = eprices[id] != null ? eprices[id] : (it.sell || 0);
+      const price = lp.e[id] != null ? lp.e[id] : eprices[id] != null ? eprices[id] : (it.sell || 0);
       const delta = a - b;
       return { id, it, key, rb, ra, b, a, delta, price, value: delta * price };
     }).sort((x, y) => (Math.abs(y.value) - Math.abs(x.value)) || (EORDER[x.id] - EORDER[y.id]));
@@ -413,7 +422,7 @@ function shotDescBase(im) {
 /* ---------- 사진을 올린 시각 ---------- */
 // 제목 옆에 그쪽에 마지막으로 사진을 넣은 시각을 보여 준다.
 // seq는 "넣은 시각(ms) × 1000 + 순번"이라 넣은 시각을 되찾을 수 있다 (예전에 저장된 사진에는 seq가 없다)
-const lastShotAt = side => cur[side].images.reduce((t, im) => Math.max(t, im.seq ? Math.floor(im.seq / 1000) : 0), 0) || null;
+const lastShotAt = side => cur[side].images.reduce((t, im) => Math.max(t, im.seq && !im.saved ? Math.floor(im.seq / 1000) : 0), 0) || null;
 const clockOf = (t, now) => {
   const d = new Date(t), h = d.getHours();
   const day = d.toDateString() === new Date(now).toDateString() ? '' : `${d.getMonth() + 1}/${d.getDate()} `;
@@ -432,19 +441,33 @@ function renderTimes() {
 setInterval(renderTimes, 30000); // 날짜가 바뀌면 시각 앞에 날짜가 붙는다
 document.addEventListener('visibilitychange', () => { if (!document.hidden) renderTimes(); });
 
+// 화면 전체 캡처처럼 인벤토리 창과 퀵슬롯이 한 장에 찍혀서, 퀵슬롯 물약도 함께 읽은 사진인지
+const alsoQuick = im => { const r = results.get(im.id); return !!r && !pending.has(im.id) && kindOf(im) !== 'quick' && kindOf(im) !== 'unknown' && (r.quick || []).some(k => ICON[k.icon]); };
+const SAVED_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8"/><path d="M7 3v5h8"/></svg>';
 function renderSide(side, agg) {
   const card = $(`.side[data-side="${side}"]`);
   const imgs = cur[side].images;
   card.classList.toggle('has-shots', imgs.length > 0);
   const shotsHTML = imgs.map(im => {
     const d = shotDesc(im), kind = kindOf(im);
+    if (im.saved) return `<li class="shot saved" data-id="${im.id}">
+      <span class="thumb" aria-hidden="true">${SAVED_ICON}</span>
+      <div class="meta">
+        <b>${KIND_KO[kind]} <small>저장한 기록 "${esc(im.name)}"에서 불러온 값</small></b>
+        <span class="desc ${d.warn ? 'warn' : ''}" title="${esc(d.text)}">${esc(d.text)}</span>
+      </div>
+      <button class="icon-btn" title="빼기" aria-label="불러온 값 빼기">✕</button>
+    </li>`;
     return `<li class="shot" data-id="${im.id}">
       <button class="thumb" style="background-image:url('${thumbURL(im)}')" title="인식 결과 크게 보기" aria-label="인식 결과 크게 보기"></button>
       <div class="meta">
-        <select aria-label="사진 종류">
-          ${['use', 'etc', 'quick'].map(k => `<option value="${k}" ${kind === k ? 'selected' : ''}>${KIND_KO[k]}</option>`).join('')}
-          ${kind === 'unknown' ? '<option value="" selected>종류 모름</option>' : ''}
-        </select>
+        <div class="kind">
+          <select aria-label="사진 종류">
+            ${['use', 'etc', 'quick'].map(k => `<option value="${k}" ${kind === k ? 'selected' : ''}>${KIND_KO[k]}</option>`).join('')}
+            ${kind === 'unknown' ? '<option value="" selected>종류 모름</option>' : ''}
+          </select>
+          ${alsoQuick(im) ? '<span class="tag plus" title="이 사진에 함께 찍힌 퀵슬롯도 읽었어요">+ 퀵슬롯</span>' : ''}
+        </div>
         <span class="desc ${d.warn ? 'warn' : ''}" title="${esc(d.text)}">${esc(d.text)}</span>
       </div>
       <button class="icon-btn" title="사진 빼기" aria-label="사진 빼기">✕</button>
@@ -457,8 +480,8 @@ function renderSide(side, agg) {
   const list = [...agg.items.entries()].filter(([id]) => USE[id]).sort((a, b) => ORDER[a[0]] - ORDER[b[0]]);
   const elist = [...agg.etc.entries()].filter(([id]) => ETCI[id]).sort((a, b) => EORDER[a[0]] - EORDER[b[0]]);
   $('.found', card).innerHTML = (agg.meso != null || list.length || elist.length) ? `
-    ${agg.meso != null ? `<div class="meso"><img class="px" src="assets/coin.png" alt="">${fmt(agg.meso)} <small>메소</small></div>` : ''}
-    ${list.length ? `<div class="slots">${list.map(([id, n]) => `<div class="slot" title="${esc(USE[id].ko)} ${fmt(n)}개">${scaled(useImg(USE[id]), 2)}${digitsHTML(n)}</div>`).join('')}</div>` : ''}
+    ${agg.meso != null ? `<div class="meso"><img class="px" src="assets/coin-ui.png" alt="">${fmt(agg.meso)} <small>메소</small></div>` : ''}
+    ${list.length ? `<div class="slots small">${list.map(([id, n]) => `<div class="slot" title="${esc(USE[id].ko)} ${fmt(n)}개">${scaled(useImg(USE[id]), 1)}${digitsHTML(n)}</div>`).join('')}</div>` : ''}
     ${elist.length ? `<div class="label">기타 아이템 ${elist.length}종</div><div class="slots small">${elist.map(([id, n]) => `<div class="slot" title="${esc(ETCI[id].ko)} ${fmt(n)}개">${scaled(etcImg(ETCI[id]), 1)}${digitsHTML(n)}</div>`).join('')}</div>` : ''}` : '';
   scaleIcons(card);
 }
@@ -507,12 +530,12 @@ function renderResult(c) {
 
   const m = c.meso;
   const rows = [`<tr class="meso-row">
-      <td><div class="item-name"><span class="ic"><img class="px" src="assets/coin.png" alt=""></span>메소</div></td>
+      <td><div class="item-name"><span class="ic"><img class="px" src="assets/coin-ui.png" alt=""></span>메소</div></td>
       <td>${numInput('before', 'meso', m.before, m.recBefore)}</td>
       <td>${numInput('after', 'meso', m.after, m.recAfter)}</td>
       <td class="${cls(m.delta)}">${sfmt(m.delta)}</td><td></td>
       <td class="${cls(m.delta)}">${sfmt(m.delta)}</td></tr>`];
-  for (const r of c.items) rows.push(rowHTML(r, useImg(r.it), effect(r.it) + (r.src === 'quick' ? ' · 퀵슬롯 숫자 기준' : ''), 'data-price', r.it.buy != null ? `NPC 상점가 ${fmt(r.it.buy)}메소` : 'NPC가 팔지 않는 아이템'));
+  for (const r of c.items) rows.push(rowHTML(r, useImg(r.it), effect(r.it) + (r.src === 'quick' ? ' · 퀵슬롯 숫자 기준' : ''), 'data-price', priceNote(r.it)));
   if (!c.useReady) rows.push('<tr><td colspan="6" class="empty">사냥 전·후 소비 창 사진을 모두 넣으면 물약 사용량도 계산해요.</td></tr>');
   else if (!c.items.length) rows.push('<tr><td colspan="6" class="empty">사진에서 물약을 찾지 못했어요.</td></tr>');
   const unknownN = c.items.filter(r => r.unknown).length;
@@ -546,34 +569,66 @@ function renderResult(c) {
   scaleIcons(box);
 }
 
+const NAME_MAX = 30; // 기록 이름 길이
+const PENCIL = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></svg>';
+// 새 기록의 기본 이름 "기록 N": 지금까지 쓴 번호 다음 번호
+const nextRecNo = () => history.reduce((m, h) => { const k = /^기록 (\d+)$/.exec(h.name || ''); return k ? Math.max(m, +k[1]) : m; }, 0) + 1;
+// 이름 없이 저장돼 있던 기록에는 오래된 것부터 차례로 이름을 붙인다
+function nameRecords() {
+  let changed = false;
+  for (let i = history.length - 1; i >= 0; i--) if (!history[i].name) { history[i].name = `기록 ${nextRecNo()}`; changed = true; }
+  if (changed) store.set(K.hist, history);
+}
+// 기록 한 건에는 이름과 총 손익만 보여 준다 (아이템별 내용은 저장만 해 둔다)
 function renderHistory() {
   $('#btnClearHistory').hidden = !history.length;
-  if (!history.length) { $('#history').innerHTML = '<p class="empty">저장한 기록이 없어요. 결과가 나오면 [기록 저장]을 눌러 주세요.</p>'; return; }
-  const tbl = (rows, priceHead) => `<div class="table-wrap"><table class="items">
-      <thead><tr><th>아이템</th><th>사냥 전</th><th>사냥 후</th><th>변화</th><th>${priceHead}</th><th>금액</th></tr></thead>
-      <tbody>${rows}</tbody></table></div>`;
-  const rowOf = (r, src) => `<tr><td><div class="item-name"><span class="ic px"><img src="${src}" alt=""></span>${esc(r.name)}</div></td><td>${fmt(r.before)}</td><td>${fmt(r.after)}</td><td class="${cls(r.delta)}">${sfmt(r.delta)}</td><td>${fmt(r.price)}</td><td class="${cls(r.value)}">${sfmt(r.value)}</td></tr>`;
+  $('#btnHistory .n').textContent = history.length || '';
+  if (!history.length) { $('#history').innerHTML = '<p class="empty">저장한 기록이 없어요. 결과가 나오면 [기록 저장]을 눌러 주세요.</p>'; syncLoaded(); return; }
   $('#history').innerHTML = history.map(h => {
     const d = new Date(h.date), p = n => String(n).padStart(2, '0');
     const when = `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
-    const etc = (h.etc || []).filter(r => r.delta !== 0);
-    // 요약 줄 아이콘: 물약 변화가 없으면(기타 창만 넣은 기록 등) 기타 아이템 변화를 보여 준다
-    const potions = h.items.filter(r => r.delta).map(r => ({ ...r, src: `assets/items/${r.icon}.png` }));
-    const used = potions.length ? potions : etc.map(r => ({ ...r, src: `assets/etc/${r.icon}.png` }));
-    return `<details class="rec" data-id="${h.id}">
-      <summary>
-        <span class="when">${when}</span>
-        <span class="used px">${used.slice(0, 8).map(r => `<span title="${esc(r.name)}"><img src="${r.src}" alt="">${sfmt(r.delta)}</span>`).join('') || '<span class="when">아이템 변화 없음</span>'}</span>
-        <span class="net ${cls(h.net)}">${h.net == null ? '-' : sfmt(h.net)}<small>메소 ${sfmt(h.meso.delta)}${h.etcValue ? ` · 기타 ${sfmt(h.etcValue)}` : ''}</small></span>
-        <button class="icon-btn del" title="이 기록 삭제" aria-label="이 기록 삭제">✕</button>
-      </summary>
-      <div class="body">
-        ${tbl(`<tr class="meso-row"><td><div class="item-name"><span class="ic"><img class="px" src="assets/coin.png" alt=""></span>메소</div></td><td>${fmt(h.meso.before)}</td><td>${fmt(h.meso.after)}</td><td class="${cls(h.meso.delta)}">${sfmt(h.meso.delta)}</td><td></td><td class="${cls(h.meso.delta)}">${sfmt(h.meso.delta)}</td></tr>` +
-          h.items.map(r => rowOf(r, `assets/items/${r.icon}.png`)).join(''), '개당 가격')}
-        ${etc.length ? `<div class="etc"><h3 class="sub">기타 아이템</h3>${tbl(etc.map(r => rowOf(r, `assets/etc/${r.icon}.png`)).join(''), '개당 판매가')}</div>` : ''}
+    return `<div class="rec" data-id="${h.id}" tabindex="0" title="${when}에 저장 · 누르면 이 기록을 불러와요">
+      <div class="rec-head">
+        <span class="rec-name">${esc(h.name)}</span>
+        <button class="icon-btn edit" type="button" title="이름 고치기" aria-label="이름 고치기">${PENCIL}</button>
+        <button class="icon-btn del" type="button" title="이 기록 삭제" aria-label="이 기록 삭제">✕</button>
       </div>
-    </details>`;
+      <div class="net ${cls(h.net)}" title="총 손익">${h.net == null ? '-' : sfmt(h.net)}</div>
+    </div>`;
   }).join('');
+  syncLoaded();
+}
+// 이름 고치기: 연필을 누르면(또는 이름을 두 번 누르면) 이름이 입력 칸으로 바뀐다. Enter나 칸 밖을 누르면 저장, Esc는 취소, 비우면 그대로 둔다
+// 불러온 기록과 이어져 있는 동안에는 [기록 저장]이 그 기록을 갱신한다.
+// 이어져 있다 = 불러온 값이 한쪽에라도 남아 있다. 양쪽 다 새 사진으로 바꿨거나 뺐으면 새 사냥이므로 새 기록으로 저장한다
+const loadedRec = () => (cur.rec && SIDES.some(s => cur[s].images.some(im => im.saved)) && history.find(h => h.id === cur.rec)) || null;
+function syncLoaded() {
+  const h = loadedRec(), btn = $('#btnSave');
+  btn.textContent = h ? '기록 갱신' : '기록 저장';
+  btn.title = h ? `불러온 "${h.name}" 기록을 지금 값으로 바꿔요` : '';
+  $$('#history .rec').forEach(el => el.classList.toggle('on', !!h && el.dataset.id === h.id));
+}
+let renamedAt = 0; // 이름 고치기가 끝난 때: 칸 밖을 눌러 이름을 저장한 그 누름으로 기록까지 불러오지 않게
+function startRename(rec) {
+  const h = history.find(h => h.id === rec.dataset.id), span = $('span.rec-name', rec);
+  if (!h || !span) return;
+  const input = document.createElement('input');
+  input.className = 'rec-name'; input.type = 'text'; input.maxLength = NAME_MAX; input.value = h.name; input.setAttribute('aria-label', '기록 이름');
+  span.replaceWith(input); input.focus(); input.select();
+  let done = false;
+  const finish = save => {
+    if (done) return; done = true;
+    const name = input.value.trim().slice(0, NAME_MAX);
+    if (save && name && name !== h.name) {
+      const old = h.name; h.name = name;
+      if (!store.set(K.hist, history)) { h.name = old; toast('저장 공간이 가득 찼어요. 오래된 기록을 지워 주세요.'); }
+    }
+    renamedAt = performance.now();
+    const back = document.createElement('span'); back.className = 'rec-name'; back.textContent = h.name;
+    input.replaceWith(back); // 목록 전체를 다시 그리지 않는다 (방금 누른 다른 단추가 사라지지 않게)
+  };
+  input.addEventListener('blur', () => finish(true));
+  input.addEventListener('keydown', e => { if (e.key === 'Enter') finish(true); else if (e.key === 'Escape') { e.stopPropagation(); finish(false); } });
 }
 
 function render() {
@@ -581,6 +636,7 @@ function render() {
   for (const s of SIDES) renderSide(s, c.A[s]);
   renderResult(c);
   renderTimes();
+  syncLoaded();
 }
 
 // 표를 다시 그려도 키보드 위치(포커스)를 잃지 않도록:
@@ -627,7 +683,7 @@ for (const side of SIDES) {
       saveCur(); render();
       if (n) toast('사진을 빼서, 그 사진 값을 직접 고친 숫자는 지웠어요.');
       $('.drop', card).focus(); // 지운 사진 자리 대신 올리기 칸으로
-    } else if (e.target.closest('.thumb')) openViewer(im, e.target.closest('.thumb'));
+    } else if (!im.saved && e.target.closest('.thumb')) openViewer(im, e.target.closest('.thumb'));
   });
   $('.shots', card).addEventListener('change', e => {
     const li = e.target.closest('.shot'); if (!li || e.target.tagName !== 'SELECT') return;
@@ -690,9 +746,11 @@ $('#result').addEventListener('change', e => {
   } else if (t.dataset.price) {
     if (v == null) delete prices[t.dataset.price]; else prices[t.dataset.price] = v;
     store.set(K.prices, prices);
+    if (cur.price) { delete cur.price.i[t.dataset.price]; saveCur(); } // 직접 고친 가격이 불러온 기록의 가격보다 먼저
   } else if (t.dataset.eprice) {
     if (v == null) delete eprices[t.dataset.eprice]; else eprices[t.dataset.eprice] = v;
     store.set(K.eprices, eprices);
+    if (cur.price) { delete cur.price.e[t.dataset.eprice]; saveCur(); }
   }
   renderKeepFocus();
 });
@@ -711,32 +769,125 @@ $('#btnSave').addEventListener('click', () => {
   };
   // 같은 결과를 두 번 저장하지 않는다
   const sig = JSON.stringify(body);
-  if (history[0] && JSON.stringify({ meso: history[0].meso, items: history[0].items, etc: history[0].etc, itemValue: history[0].itemValue, etcValue: history[0].etcValue, net: history[0].net }) === sig) {
-    toast('방금 저장한 결과와 같아요. 이미 기록에 있어요.'); return;
+  const same = h => h && JSON.stringify({ meso: h.meso, items: h.items, etc: h.etc, itemValue: h.itemValue, etcValue: h.etcValue, net: h.net }) === sig;
+  // 기록을 불러와서 보고 있었다면 새 기록을 만들지 않고 그 기록을 지금 값으로 바꾼다 (이름·저장한 때·목록 자리는 그대로)
+  const loaded = loadedRec();
+  if (loaded) {
+    if (same(loaded)) { toast(`"${loaded.name}" 기록과 같아요. 바뀐 게 없어요.`); return; }
+    const old = { ...loaded };
+    Object.assign(loaded, body);
+    if (!store.set(K.hist, history)) { Object.assign(loaded, old); toast('저장 공간이 가득 찼어요. 오래된 기록을 지워 주세요.'); return; }
+    renderHistory();
+    toast(`"${loaded.name}" 기록을 갱신했어요.`);
+    return;
   }
-  const rec = { id: uid(), date: Date.now(), ...body };
+  if (same(history[0])) { toast('방금 저장한 결과와 같아요. 이미 기록에 있어요.'); return; }
+  const rec = { id: uid(), date: Date.now(), name: `기록 ${nextRecNo()}`, ...body };
   history.unshift(rec);
   if (!store.set(K.hist, history)) { history.shift(); toast('저장 공간이 가득 찼어요. 오래된 기록을 지워 주세요.'); return; }
   renderHistory();
   toast('기록을 저장했어요.');
-  $('#historyCard').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  $('#history').scrollTop = 0; // 새 기록은 맨 위
 });
 
 $('#btnReset').addEventListener('click', () => {
   if (!confirm('올린 사진과 고친 숫자를 모두 지우고 새로 시작할까요? (저장한 기록은 남아요)')) return;
   generation++; // 아직 인식 중인 사진은 버린다
   for (const s of SIDES) cur[s].images.forEach(dropImage);
-  cur = empty(); results.clear(); pending.clear(); saveCur(); setActive('before'); render();
+  cur = empty(); results.clear(); pending.clear(); saveCur(); setActive('before'); render(); renderHistory();
   scrollTo({ top: 0, behavior: 'smooth' });
 });
 
 $('#history').addEventListener('click', e => {
-  const del = e.target.closest('.del'); if (!del) return;
-  e.preventDefault();
-  const id = del.closest('.rec').dataset.id;
-  if (!confirm('이 기록을 삭제할까요?')) return;
-  history = history.filter(h => h.id !== id); store.set(K.hist, history); renderHistory();
+  const rec = e.target.closest('.rec'); if (!rec) return;
+  if (e.target.closest('.edit')) { startRename(rec); return; }
+  if (e.target.closest('.del')) {
+    if (!confirm('이 기록을 삭제할까요?')) return;
+    history = history.filter(h => h.id !== rec.dataset.id); store.set(K.hist, history); renderHistory();
+    return;
+  }
+  // 그 밖의 곳을 누르면 이 기록을 본문에 불러온다
+  if (e.target.closest('input') || performance.now() - renamedAt < 300) return;
+  const h = history.find(h => h.id === rec.dataset.id); if (h) loadRecord(h);
 });
+$('#history').addEventListener('keydown', e => {
+  if (e.key !== 'Enter' || !e.target.matches('.rec')) return;
+  const h = history.find(h => h.id === e.target.dataset.id); if (h) loadRecord(h);
+});
+
+/* ---------- 저장한 기록 불러오기 ---------- */
+// 기록에는 사진 없이 숫자만 남아 있다. 그 숫자를 "사진에서 읽은 결과"처럼 만들어 사냥 전·후 칸에 넣으면
+// 나머지(합산·계산·그리기)는 사진을 넣었을 때와 똑같이 돌아간다. saved: true = 사진 없이 기록에서 온 항목
+function loadRecord(h) {
+  // 지금 올려 둔 사진이나 고친 숫자가 있으면 사라지므로 먼저 묻는다 (불러온 기록만 보고 있었다면 묻지 않는다)
+  const busy = SIDES.some(s => cur[s].images.some(im => !im.saved) || Object.keys(cur.edits[s]).length);
+  if (busy && !confirm(`지금 올려 둔 사진과 고친 숫자를 지우고 "${h.name}" 기록을 불러올까요?`)) return;
+  generation++; // 아직 인식 중인 사진은 버린다
+  for (const s of SIDES) cur[s].images.forEach(dropImage);
+  cur = empty(); results.clear(); pending.clear();
+  const items = (h.items || []).filter(r => USE[r.id]), etc = (h.etc || []).filter(r => ETCI[r.id]);
+  const put = (side, kind, rows, pre) => {
+    const res = { v: VERSION, kind, inventory: true, meso: h.meso ? h.meso[side] : null, warn: {},
+      known: rows.filter(r => r[side] > 0).map(r => ({ icon: pre + r.icon, count: r[side] })) };
+    const im = { id: uid(), seq: nextSeq(), name: h.name, dataURL: null, kind, saved: true, res };
+    cur[side].images.push(im); results.set(im.id, res);
+  };
+  for (const side of SIDES) {
+    if (items.length || !etc.length) put(side, 'use', items, 'u:'); // 메소만 있는 기록도 소비 창으로
+    if (etc.length) put(side, 'etc', etc, 'e:');
+  }
+  // 저장할 때의 개당 가격이 지금 가격과 다르면 그때 가격으로 보여 준다. 이 기록을 보는 동안만이고, 기억해 둔 가격은 바꾸지 않는다
+  cur.price = { i: {}, e: {} };
+  for (const r of items) if (r.price !== (prices[r.id] != null ? prices[r.id] : defaultPrice(USE[r.id]))) cur.price.i[r.id] = r.price;
+  for (const r of etc) if (r.price !== (eprices[r.id] != null ? eprices[r.id] : (ETCI[r.id].sell || 0))) cur.price.e[r.id] = r.price;
+  cur.rec = h.id;
+  saveCur(); setActive('before'); render(); renderHistory();
+  if (histPhone.matches) setHistOpen(false);
+  toast(`"${h.name}" 기록을 불러왔어요.`);
+  scrollTo({ top: 0, behavior: 'smooth' });
+}
+
+// 지난 기록 칸 접기·펴기. 넓은 화면에서는 고른 상태를 기억하고, 휴대폰(좁은 화면)에서는 화면을 가리므로 늘 접힌 채로 시작한다 (index.html 맨 위에서도 같은 기준으로 먼저 접어 둔다)
+const histPhone = matchMedia('(max-width: 699.98px)');
+const histOpen = () => !document.documentElement.classList.contains('hist-closed');
+function setHistOpen(open, remember = true) {
+  document.documentElement.classList.toggle('hist-closed', !open);
+  $('#btnHistory').setAttribute('aria-expanded', open);
+  if (remember && !histPhone.matches) store.set(K.histOpen, open ? 1 : 0);
+}
+setHistOpen(!histPhone.matches && store.get(K.histOpen, 1) !== 0, false);
+$('#btnHistory').addEventListener('click', () => setHistOpen(true));
+$('#btnHistClose').addEventListener('click', () => setHistOpen(false));
+// 휴대폰에서는 칸 바깥을 누르면 접는다 (그 누름은 아래 화면으로 넘기지 않는다)
+document.addEventListener('click', e => {
+  if (!histPhone.matches || !histOpen() || e.target.closest('#historyCard, #btnHistory')) return;
+  setHistOpen(false); e.preventDefault(); e.stopPropagation();
+}, true);
+addEventListener('keydown', e => { if (e.key === 'Escape' && histPhone.matches && histOpen()) setHistOpen(false); });
+
+// 스크롤 따라오기: 지난 기록 칸은 화면 가운데 높이에 떠 있다. 스크롤하면 화면과 함께 잠깐 끌려갔다가,
+// 용수철에 매달린 것처럼 속도가 붙으며 가운데로 돌아온다 (css의 --drift가 끌려간 거리)
+const stillMotion = matchMedia('(prefers-reduced-motion: reduce)'); // 움직임을 줄이도록 설정한 기기에서는 가만히 둔다
+const SPRING = 60, DAMP = 10; // 당기는 힘, 속도를 줄이는 힘 (힘을 키우면 빨리, 줄이는 힘을 낮추면 더 출렁이며 돌아온다)
+let driftY = 0, driftV = 0, driftRaf = 0, driftT = 0, lastScrollY = scrollY;
+const setDrift = y => document.documentElement.style.setProperty('--drift', y.toFixed(1) + 'px');
+function driftStep(now) {
+  const dt = Math.min(0.033, Math.max(0.001, (now - driftT) / 1000)); driftT = now;
+  driftV += (-SPRING * driftY - DAMP * driftV) * dt;
+  driftY += driftV * dt;
+  if (Math.abs(driftY) < 0.3 && Math.abs(driftV) < 3) { driftY = driftV = 0; driftRaf = 0; } // 다 돌아왔으면 멈춘다
+  else driftRaf = requestAnimationFrame(driftStep);
+  setDrift(driftY);
+}
+addEventListener('scroll', () => {
+  const d = scrollY - lastScrollY; lastScrollY = scrollY;
+  if (!d || stillMotion.matches || histPhone.matches) return;
+  // 칸이 화면 밖으로 나가지 않을 만큼만 끌려간다
+  const box = histOpen() ? $('#historyCard') : $('#btnHistory');
+  const room = Math.max(0, (innerHeight - box.offsetHeight) / 2 - 8);
+  driftY = Math.max(-room, Math.min(room, driftY - d));
+  if (!driftRaf) { driftT = performance.now(); driftRaf = requestAnimationFrame(driftStep); }
+}, { passive: true });
 $('#btnClearHistory').addEventListener('click', () => {
   if (!confirm(`저장한 기록 ${history.length}개를 모두 삭제할까요? 되돌릴 수 없어요.`)) return;
   history = []; store.set(K.hist, history); renderHistory();
@@ -779,13 +930,15 @@ applyTheme();
 initCursor();
 setActive(activeSide);
 render();
+nameRecords();
 renderHistory();
 (async () => {
   // 새로고침 전에 넣어 둔 사진: 저장해 둔 인식 결과를 그대로 쓰고, 인식 방식이 바뀌었으면 다시 인식
   // (저장하지 못한 큰 사진은 뺀다)
-  for (const s of SIDES) cur[s].images = cur[s].images.filter(im => im.dataURL);
+  for (const s of SIDES) cur[s].images = cur[s].images.filter(im => im.dataURL || im.saved);
   let redone = false;
   for (const s of SIDES) for (const im of cur[s].images) {
+    if (im.saved) { results.set(im.id, im.res); continue; } // 기록에서 불러온 값: 사진이 없고 다시 인식할 것도 없다
     // 썸네일은 큰 data: 주소 대신 가벼운 blob: 주소로
     if (!im._blob) try {
       im._blob = await (await fetch(im.dataURL)).blob();

@@ -1,7 +1,7 @@
 /*
  * 사진 분석을 화면과 따로(백그라운드) 돌려서, 큰 캡처를 넣어도 화면이 멈추지 않게 한다.
  * 메시지: { type:'warm', icons, base }  → 아이콘 미리 받기
- *         { id, blob, icons, base }    → 분석 결과 { id, result, crop }
+ *         { id, blob, icons, base, loose } → 분석 결과 { id, result, crop }  (loose: 확대된 캡처를 되돌려 둔 사진)
  */
 import { loadTemplates, processBlob } from './recognize.js';
 
@@ -15,7 +15,7 @@ self.onmessage = async e => {
   if (m.type === 'warm') { templates(m.icons, m.base).catch(() => {}); return; }
   try {
     const tpl = await templates(m.icons, m.base);
-    const out = await processBlob(m.blob, tpl);
+    const out = await processBlob(m.blob, tpl, { loose: !!m.loose });
     self.postMessage({ id: m.id, ...out });
   } catch (err) {
     self.postMessage({ id: m.id, error: String(err && err.message || err) });
