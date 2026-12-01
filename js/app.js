@@ -93,7 +93,14 @@ function analyzeBlob(blob, opts = {}) {
   return new Promise((resolve, reject) => {
     const id = ++jobSeq; jobs.set(id, { resolve, reject });
     worker.postMessage({ id, blob, icons: ICON_URLS, base: location.href, loose: !!opts.loose });
-  }).catch(() => analyzeHere(blob, opts));
+  }).then(out => {
+    if (out.v === VERSION) return out;
+    // 백그라운드 쪽이 다른 버전의 인식 코드로 읽었다 (사이트가 바뀐 직후 브라우저가 예전 파일을 붙들고 있을 때).
+    // 그 결과를 쓰면 화면 쪽 버전 번호가 붙어 저장돼서 새로고침해도 고쳐지지 않는다 → 버리고 화면 쪽 코드로 다시 읽는다
+    console.warn('worker runs another version, analyzing here instead', out.v, VERSION);
+    if (worker) { worker.terminate(); worker = null; for (const j of jobs.values()) j.reject(new Error('worker')); jobs.clear(); }
+    return analyzeHere(blob, opts);
+  }, () => analyzeHere(blob, opts));
 }
 
 /* ---------- 알림 ---------- */
@@ -535,7 +542,7 @@ function renderResult(c) {
       <td>${numInput('after', 'meso', m.after, m.recAfter)}</td>
       <td class="${cls(m.delta)}">${sfmt(m.delta)}</td><td></td>
       <td class="${cls(m.delta)}">${sfmt(m.delta)}</td></tr>`];
-  for (const r of c.items) rows.push(rowHTML(r, useImg(r.it), effect(r.it) + (r.src === 'quick' ? ' · 퀵슬롯 숫자 기준' : ''), 'data-price', priceNote(r.it)));
+  for (const r of c.items) rows.push(rowHTML(r, useImg(r.it), effect(r.it),'data-price', priceNote(r.it)));
   if (!c.useReady) rows.push('<tr><td colspan="6" class="empty">사냥 전·후 소비 창 사진을 모두 넣으면 물약 사용량도 계산해요.</td></tr>');
   else if (!c.items.length) rows.push('<tr><td colspan="6" class="empty">사진에서 물약을 찾지 못했어요.</td></tr>');
   const unknownN = c.items.filter(r => r.unknown).length;

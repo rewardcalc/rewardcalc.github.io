@@ -17,7 +17,7 @@ const CELL = 32;                        // 칸 크기
 const GRID_COLS = 5, GRID_ROWS = 6;     // 인벤토리 창에 보이는 칸: 5열 × 6줄
 const MIN_VIS = 6;                      // 사진 끝에서 잘린 칸은 이만큼(픽셀)은 보여야 칸으로 친다
 // 인식 방식이 바뀌면 올린다 → 저장해 둔 인식 결과를 버리고 다시 인식
-export const VERSION = 8;
+export const VERSION = 9;
 // 느슨한 비교 (확대된 캡처를 원래 크기로 되돌린 사진): 색이 조금씩 틀어져 있어서
 // "모든 점이 오차 안에 드는가" 대신 "평균 색 차이가 가장 작은 것"을 고르고, 차이가 너무 크면 버린다
 const LOOSE = {
@@ -28,6 +28,7 @@ const LOOSE = {
   digitNear: 0.75, //             가까운 점 비율 하한 ('1'처럼 가는 숫자는 가장자리 오차 영향이 크다)
   qdigit: 30,      // 퀵슬롯 개수 숫자: 어두운 바탕 위에서는 한 픽셀 굵기의 흰 획이 더 많이 흐려져서 한도를 조금 넓힌다
   qdigitNear: 0.6, //                  (인벤토리 칸은 바탕이 밝아 위 한도로 충분하다)
+  beside: 80,      // 확실한 퀵슬롯 물약 자리에서 이 거리(원래 픽셀) 안의 후보는 색 차이가 커도 함께 읽어 본다 (퀵슬롯 칸 간격은 35쯤)
   spot: 30,        // 퀵슬롯 물약 자리: 위치를 다시 맞춘 뒤 아이콘 윗부분의 평균 색 차이 한도 (맞는 자리는 20 아래)
   grid: 16,        // 칸 테두리·바탕 색 허용 오차 (원본은 4)
   content: 14,     // 빈 칸인지 볼 때 바탕·테두리 색 허용 오차 (원본은 6)
@@ -402,12 +403,13 @@ function cellDigits(img, grid, digits) {
   return { runs: digitRuns(hits, mask, w), mask };
 }
 // 왼쪽 위 모서리가 (x0..x1, y0..y1) 안에 있는 개수 숫자들: 가장 잘 맞는 숫자가 있는 줄에서, 잘 맞는 숫자부터 겹치지 않게
-function digitsIn(img, digits, x0, x1, y0, y1, maxMean = LOOSE.digit, minNear = LOOSE.digitNear) {
+// skip: 비교에서 뺄 자리(주황색 틀 등). 주면 그 자리를 뺀 나머지로 맞춰 보고, 남은 점이 절반 가까이는 되어야 한다
+function digitsIn(img, digits, x0, x1, y0, y1, maxMean = LOOSE.digit, minNear = LOOSE.digitNear, skip = null) {
   const { w, h } = img, cand = [];
   for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) for (const t of digits) {
     if (x < 0 || y < 0 || x + t.w > w || y + t.h > h) continue;
-    const f = fitAt(img, null, t, x, y, maxMean);
-    if (f && f.near >= minNear) cand.push({ ch: t.key, x, y, w: t.w, h: t.h, t, mean: f.mean });
+    const f = fitAt(img, skip, t, x, y, maxMean);
+    if (f && f.near >= minNear && f.seen >= t.n * 0.45) cand.push({ ch: t.key, x, y, w: t.w, h: t.h, t, mean: f.mean });
   }
   if (!cand.length) return [];
   cand.sort((a, b) => a.mean - b.mean);
@@ -441,6 +443,26 @@ const quickTop = t => { // 숫자가 덮지 않는 윗부분의 점만 모은 �
   for (let k = 0; k < t.quick.n; k++) if (P[k * 5 + 1] <= t.h - 13) pts.push(P[k * 5], P[k * 5 + 1], P[k * 5 + 2], P[k * 5 + 3], P[k * 5 + 4]);
   return t.quick.top = pts.length >= 30 * 5 ? { pts, n: pts.length / 5 } : { pts: P, n: t.quick.n };
 };
+// 퀵슬롯 칸의 단축키 글자(End, Pup 같은 반투명한 흰 글자)가 덮은 점인지: 세 색 모두 템플릿보다 어둡지 않고, 하나 이상은 뚜렷이 밝다
+// 가는 물약(전사·명사수의 물약 등)은 점이 적어서, 글자에 덮인 점을 틀린 점으로 세면 물약을 놓친다 → 그런 점은 비교에서 뺀다
+function whitened(R, G, B, r, g, b) {
+  return R >= r - 12 && G >= g - 12 && B >= b - 12 && (R > r + LOOSE.near || G > g + LOOSE.near || B > b + LOOSE.near);
+}
+// fitAt과 같되 글자에 덮인 점도 건너뛴다. seen: 실제로 비교한 점 수
+function fitUnderLabel(img, mask, t, ox, oy, maxMean) {
+  const { w, d } = img, P = t.pts, n = t.n;
+  let sum = 0, seen = 0, near = 0;
+  for (let k = 0; k < n; k++) {
+    const p = (oy + P[k * 5 + 1]) * w + ox + P[k * 5];
+    if (mask && mask[p]) continue;
+    const i = p * 4, r = P[k * 5 + 2], g = P[k * 5 + 3], b = P[k * 5 + 4];
+    if (whitened(d[i], d[i + 1], d[i + 2], r, g, b)) continue;
+    const e = Math.max(Math.abs(d[i] - r), Math.abs(d[i + 1] - g), Math.abs(d[i + 2] - b));
+    sum += e; seen++;
+    if (e <= LOOSE.near) near++;
+  }
+  return seen && sum / seen <= maxMean ? { mean: sum / seen, near: near / seen, seen } : null;
+}
 function findQuickLoose(img, icons, digits, skip, rough = false) {
   const { w, h, d } = img, T = LOOSE.near, bk = looseBuckets(img), stage = [];
   const seen = new Uint8Array(w * h), need = rough ? 0.6 : 0.75; // 윗부분 점 가운데 비슷해야 하는 비율
@@ -467,17 +489,27 @@ function findQuickLoose(img, icons, digits, skip, rough = false) {
       seen[o] = 0; // 다음 아이콘을 위해 지운다
       const ox = o % w, oy = (o / w) | 0;
       const near = k => { const p = ((oy + Q[k * 5 + 1]) * w + ox + Q[k * 5]) * 4; return same(d, p, Q[k * 5 + 2], Q[k * 5 + 3], Q[k * 5 + 4], T); };
-      let ok = 0;
-      for (let j = 0; j < 12; j++) if (near(((j + 0.5) * m / 12) | 0)) ok++;
-      if (ok < (rough ? 6 : 8)) continue;
-      ok = 0;
-      for (let j = 0; j < m; j++) { if (near(j)) ok++; else if (j - ok > m * (1 - need)) break; }
-      if (ok < m * need) continue;
+      const under = k => { const p = ((oy + Q[k * 5 + 1]) * w + ox + Q[k * 5]) * 4; return whitened(d[p], d[p + 1], d[p + 2], Q[k * 5 + 2], Q[k * 5 + 3], Q[k * 5 + 4]); };
       const box = { x: ox, y: oy, w: t.w, h: t.h };
-      if (skip(box)) continue;
-      if (rough) { stage.push({ t, ...box, mean: 1 - ok / m }); continue; }
-      const f = fitAt(img, null, top, ox, oy, LOOSE.icon);
-      if (f && f.near >= LOOSE.iconNear) stage.push({ t, ...box, mean: f.mean });
+      let ok = 0;
+      if (rough) {
+        for (let j = 0; j < 12; j++) if (near(((j + 0.5) * m / 12) | 0)) ok++;
+        if (ok < 6) continue;
+        ok = 0;
+        for (let j = 0; j < m; j++) { if (near(j)) ok++; else if (j - ok > m * (1 - need)) break; }
+        if (ok < m * need || skip(box)) continue;
+        stage.push({ t, ...box, mean: 1 - ok / m });
+        continue;
+      }
+      // 글자에 덮인 점은 맞은 것도 틀린 것도 아니다. 다만 덮이지 않은 점이 절반은 남아야 한다
+      let lab = 0;
+      for (let j = 0; j < 12; j++) { const k = ((j + 0.5) * m / 12) | 0; if (near(k)) ok++; else if (under(k)) lab++; }
+      if (ok < 5 || ok + lab < 8) continue;
+      ok = 0; lab = 0;
+      for (let j = 0; j < m; j++) { if (near(j)) ok++; else if (under(j)) lab++; else if (j - ok - lab > m * (1 - need)) break; }
+      if (m - lab < m * 0.5 || ok < (m - lab) * need || skip(box)) continue;
+      const f = fitUnderLabel(img, null, top, ox, oy, LOOSE.icon);
+      if (f && f.near >= LOOSE.iconNear && f.seen >= m * 0.5) stage.push({ t, ...box, mean: f.mean });
     }
   }
   // 잘 맞는 순으로 자리별로 묶는다. 자리마다 아이콘 종류가 다른 후보를 3개까지 남긴다
@@ -498,7 +530,7 @@ function findQuickLoose(img, icons, digits, skip, rough = false) {
       const hits = digitsIn(img, digits, c.x - 8, c.x + 30, c.y + 6, c.y + t.h, LOOSE.qdigit, LOOSE.qdigitNear);
       const run = digitRuns(hits, mask, w).filter(r => r.x >= c.x - 8 && r.x <= c.x + 8)
         .sort((a, b) => Math.abs(a.x - c.x) - Math.abs(b.x - c.x))[0];
-      const fit = run && fitAt(img, mask, q, c.x, c.y, best ? best.mean : LOOSE.icon);
+      const fit = run && fitUnderLabel(img, mask, q, c.x, c.y, best ? best.mean : LOOSE.icon);
       for (const hit of hits) for (let k = 0; k < hit.t.n; k++) mask[(hit.y + hit.t.pts[k * 5 + 1]) * w + hit.x + hit.t.pts[k * 5]] = 0; // 다음 후보를 위해 지운다
       if (!fit || fit.near < LOOSE.iconNear || fit.seen < q.n * 0.4 || (best && fit.mean >= best.mean)) continue;
       best = { icon: t.key, x: c.x, y: c.y, w: c.w, h: c.h, mean: fit.mean, count: run.value };
@@ -911,10 +943,11 @@ export function analyze(img, tpl, withWarn = true, loose = false) {
     const ring = clip ? clip.ring : new Uint8Array(img.w * img.h), widest = rs => Math.max(0, ...rs.map(r => r.w)); unsure = 0;
     for (const c of grid) if (c.framed || c.clipped) {
       if (c.framed) maskFrame(img, ring, c);
-      if (loose) continue; // 느슨한 비교에서는 가려진 숫자를 다시 맞춰 보지 않는다
       // 틀을 빼고 읽은 숫자가 더 길 때만(= 앞자리가 틀에 덮였던 것) 바꾼다
       const old = runs.filter(r => r.x >= c.x - 2 && r.x <= c.x + 26 && r.y >= c.y + 10 && r.y <= c.y + 24);
-      const again = framedDigits(img, ring, mask, c, tpl.digits);
+      const again = loose
+        ? { runs: digitRuns(digitsIn(img, tpl.digits, c.x - 2, c.x + 26, c.y + 10, c.y + 24, LOOSE.digit, LOOSE.digitNear, ring), mask, img.w), unsure: false }
+        : framedDigits(img, ring, mask, c, tpl.digits);
       if (widest(again.runs) > widest(old)) { for (const r of old) runs.splice(runs.indexOf(r), 1); runs.push(...again.runs); if (again.unsure) unsure++; }
     }
     for (let p = 0; p < ring.length; p++) if (ring[p]) mask[p] = 1;
@@ -1381,9 +1414,18 @@ function withQuick(px, f, inv, tpl) {
   // 둘레가 모두 인벤토리 쪽 되돌린 범위 안이면 따로 붙일 필요가 없다 (인벤토리 칸의 물약들도 여기서 걸러진다)
   const covered = b => { const p = around(b); return p.i0 >= ib.i0 && p.i1 <= ib.i1 && p.j0 >= ib.j0 && p.j1 <= ib.j1; };
   // 느슨하게 찾은 자리마다 위치를 다시 맞춰 보고, 그러고도 색 차이가 큰 자리는 버린다. 잘 맞는 순으로 24곳까지
-  const parts = findQuickLoose(base, useIcons, tpl.digits, covered, true).slice(0, 200)
-    .map(sp => ({ sp, a: alignSpot(px, f, sp.t, wb.i0 + sp.x, wb.j0 + sp.y) }))
-    .filter(e => e.a.e <= LOOSE.spot).sort((x, y) => x.a.e - y.a.e).slice(0, 24)
+  const cands = findQuickLoose(base, useIcons, tpl.digits, covered, true).slice(0, 200)
+    .map(sp => ({ sp, a: alignSpot(px, f, sp.t, wb.i0 + sp.x, wb.j0 + sp.y) })).sort((x, y) => x.a.e - y.a.e);
+  const sure = cands.filter(e => e.a.e <= LOOSE.spot).slice(0, 24);
+  // 퀵슬롯 칸의 단축키 글자(End, Pup 등)가 아이콘 윗부분을 덮으면 색 차이가 커져서 위에서 떨어진다 (가는 물약일수록).
+  // 확실한 자리에서 퀵슬롯 두 칸 거리 안에 있는 후보는 같은 퀵슬롯의 물약일 가능성이 높으니 함께 붙여서 읽어 본다.
+  // 위치는 덮인 점 때문에 잘못 맞춰졌을 수 있어서, 가장 가까운 확실한 자리의 어긋남을 따른다 (어긋남은 화면 위에서 천천히 변한다)
+  const far = (a, b) => Math.max(Math.abs(a.x - b.x), Math.abs(a.y - b.y));
+  const beside = cands.filter(e => e.a.e > LOOSE.spot).map(e => {
+    const near = sure.filter(s => far(s.sp, e.sp) <= LOOSE.beside).sort((p, q) => far(p.sp, e.sp) - far(q.sp, e.sp))[0];
+    return near && { sp: e.sp, a: near.a };
+  }).filter(Boolean).slice(0, 12);
+  const parts = [...sure, ...beside]
     .map(({ sp, a }) => ({ box: around(sp), f: { ...f, ax: f.ax + f.sx * a.di, ay: f.ay + f.sy * a.dj } }));
   if (!parts.length) return null;
   const B = {
